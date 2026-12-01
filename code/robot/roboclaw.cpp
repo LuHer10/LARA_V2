@@ -154,7 +154,7 @@ bool RoboClaw::readEncoders(uint8_t address, uint32_t& encoder1, uint32_t& encod
     
     // Read 10 bytes: 4 bytes of encoder1, 4 bytes of encoder2, 2 CRC
     uint8_t response[10];
-    readCommand(address, M1_M2_ENCODERS, response, 10);
+    if(!readCommand(address, M1_M2_ENCODERS, response, 10));
 
     uint32_t encoderValue1 = ((uint32_t)response[0] << 24) |
                              ((uint32_t)response[1] << 16) |
@@ -168,6 +168,8 @@ bool RoboClaw::readEncoders(uint8_t address, uint32_t& encoder1, uint32_t& encod
                         
     encoder1 = encoderValue1;
     encoder2 = encoderValue2;
+
+    std::cout << std::hex << encoderValue1 << " " << encoderValue2 << "\n";
 
     return true;
 }

@@ -61,7 +61,7 @@ void Base::readEncoders()
         y +=  (d_xr * sin(ang + d_ang/2) + d_yr * cos(ang + d_ang/2));
         ang += d_ang;
         
-        std::cout << "Odom: " << x << " " << y << " " << ang << std::endl;
+        //std::cout << "Odom: " << x << " " << y << " " << ang << std::endl;
     }
     
 }

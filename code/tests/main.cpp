@@ -208,11 +208,11 @@ int main() {
 
         //arm.moveWristIncr(d4);
 
-        printf("Brazo motores: %f, %f, %f \n", q1*180.0f/M_PI, q2*180.0f/M_PI, q3*180.0f/M_PI);
-        if (arm) {
-            printf("motor start: %f, %f, %f \n", arm->m1_start.load()*180.0f/M_PI, arm->m2_start.load()*180.0f/M_PI, arm->m3_start.load()*180.0f/M_PI);
-            printf("motor offset: %f, %f, %f \n", arm->m1_offset.load()*180.0f/M_PI, arm->m2_offset.load()*180.0f/M_PI, arm->m3_offset.load()*180.0f/M_PI);
-        }
+        //printf("Brazo motores: %f, %f, %f \n", q1*180.0f/M_PI, q2*180.0f/M_PI, q3*180.0f/M_PI);
+        //if (arm) {
+        //    printf("motor start: %f, %f, %f \n", arm->m1_start.load()*180.0f/M_PI, arm->m2_start.load()*180.0f/M_PI, arm->m3_start.load()*180.0f/M_PI);
+        //    printf("motor offset: %f, %f, %f \n", arm->m1_offset.load()*180.0f/M_PI, arm->m2_offset.load()*180.0f/M_PI, arm->m3_offset.load()*180.0f/M_PI);
+        //}
         //printf("Brazo X Y theta: %f, %f, %f, %d \n", x_left, arm_y, arm_th, manual);
         //printf("Esto??: %d, %d, %d  \n", d1, d2, d3);
 
