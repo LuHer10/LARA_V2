@@ -1,0 +1,673 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{amsmath}
+\usepackage[obeyspaces,spaces]{url}
+\usepackage[hidelinks]{hyperref}
+
+% Inline code that may line-break after _ : ( , and similar.
+\DeclareUrlCommand\code{\urlstyle{tt}}
+\setlength{\emergencystretch}{2em}
+
+\definecolor{codebg}{gray}{0.96}
+\definecolor{codecomment}{rgb}{0.25,0.45,0.25}
+\definecolor{codekeyword}{rgb}{0.1,0.1,0.55}
+
+\lstset{
+  language=C++,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{codekeyword}\bfseries,
+  commentstyle=\color{codecomment}\itshape,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{gray!40},
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  showstringspaces=false,
+  xleftmargin=0.5em,
+  xrightmargin=0.5em,
+  aboveskip=0.8em,
+  belowskip=0.8em
+}
+
+\title{\textbf{steadywin2}\\[0.3em]\large A C++ driver for SteadyWin GIM motors over CAN}
+\author{LARA V2}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\code{steadywin2} is a C++17 library for controlling SteadyWin GIM series
+motor drivers over CAN with the SteadyWin GIM protocol (spec rev.~2.2). It
+covers every command in the spec: configuration, torque/speed/position
+control, runtime gains, status, faults, live readings and calibration. Each
+call returns a typed result code. The library replaces the older
+\code{Steadywin} class (\code{steadywin.h}) and can be used alongside it.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Overview}
+
+The library consists of two files in \code{code/robot}:
+
+\begin{itemize}
+  \item \code{steadywin2.h}: public interface, all inside
+        \code{namespace steadywin2};
+  \item \code{steadywin2.cpp}: implementation.
+\end{itemize}
+
+It builds on the project's \code{SocketCAN} class (\code{socketcan.h}) and
+needs nothing else. One \code{steadywin2::Motor} object represents one motor
+on the bus, identified by its CAN ID. Several \code{Motor} objects can share
+one \code{SocketCAN} bus.
+
+\subsection*{Design summary}
+\begin{itemize}
+  \item \textbf{Request/reply.} Every command sends one 8-byte standard CAN
+        frame to the motor's ID and waits (20\,ms by default) for the reply.
+  \item \textbf{Typed results.} Every command returns a
+        \code{steadywin2::Result}: the driver's result code, or
+        \code{Result::Timeout} when no reply arrived.
+  \item \textbf{No hidden bus traffic.} Constructing a \code{Motor} does not
+        talk to the motor and destroying it sends nothing. Bus traffic only
+        happens when a method is called.
+  \item \textbf{Typed identifiers.} Commands, configuration items,
+        parameters and indicators are \code{enum class} values, so passing
+        the wrong kind of ID does not compile.
+  \item \textbf{Thread safe.} The bus lock in \code{SocketCAN::request}
+        keeps requests and replies paired; a mutex inside each \code{Motor}
+        guards its cached values.
+\end{itemize}
+
+%======================================================================
+\section{Building}
+
+\code{steadywin2.cpp} is part of the \code{robotlib} library defined in
+\code{code/robot/CMakeLists.txt}. Any target that links against
+\code{robotlib} can use it:
+
+\begin{lstlisting}
+#include "socketcan.h"
+#include "steadywin2.h"
+\end{lstlisting}
+
+To add a new test program, add its source file to the \code{TEST_SOURCES}
+list in \code{code/tests/CMakeLists.txt}. Build as usual:
+
+\begin{lstlisting}[language=bash]
+cd code/tests/build
+cmake ..
+make stw2_test
+\end{lstlisting}
+
+\code{steadywin2.h} can be included in the same file as the old
+\code{steadywin.h}: everything new is inside \code{namespace steadywin2} and
+uses scoped enums, so the names do not clash.
+
+%======================================================================
+\section{Quick start}
+
+\begin{lstlisting}
+#include "socketcan.h"
+#include "steadywin2.h"
+#include <iostream>
+
+using namespace steadywin2;
+
+int main()
+{
+    SocketCAN can("can0");
+    if (!can.open()) return 1;
+
+    Motor m(&can, 1);            // motor with CAN ID 1
+    if (!m.init()) {             // reads gear ratio and torque constant
+        std::cerr << "motor 1 not responding\n";
+        return 1;
+    }
+
+    float deg;
+    if (ok(m.position_deg(deg)))
+        std::cout << "position " << deg << " deg\n";
+
+    Result r = m.start();
+    if (!ok(r)) {
+        std::cerr << "start failed: " << to_string(r) << "\n";
+        return 1;
+    }
+
+    // Go to 45 deg over 500 ms
+    if (ok(m.position_control_deg(45.0f, 500))) {
+        Feedback fb = m.feedback();
+        std::cout << "torque " << fb.torque << " N.m\n";
+    }
+
+    m.stop();
+}
+\end{lstlisting}
+
+%======================================================================
+\section{Concepts}
+
+\subsection{CAN frames}
+
+From the spec (rev.~2.2):
+\begin{itemize}
+  \item standard (11-bit) data frames, DLC = 8;
+  \item byte 0 is the command, and the reply repeats it in byte 0;
+  \item multi-byte values are little-endian, and floats are IEEE-754 single
+        precision.
+\end{itemize}
+
+Requests are sent with the motor's CAN ID as the frame ID. The spec does not
+say which CAN ID replies come from. The library accepts a reply when it is a
+standard data frame and:
+
+\begin{itemize}
+  \item byte 0 repeats the command, and
+  \item for commands that select an item, the reply also repeats it: the
+        configuration type and ID (Modify/Retrieve Configuration), the
+        parameter ID (Modify/Retrieve Parameter), the indicator ID (Retrieve
+        Indicator) or the calibration type (Calibrate).
+\end{itemize}
+
+\code{SocketCAN::request} holds the bus lock for the whole exchange and
+throws away frames queued before the request. Only one request is
+outstanding at a time, so these checks are enough to pair each reply with
+its request, even when several motors share the bus.
+
+\subsection{Results}
+\label{sec:results}
+
+\begin{longtable}{@{}l>{\ttfamily}ll@{}}
+\toprule
+\textbf{Value} & \textrm{\textbf{Code}} & \textbf{Meaning} \\
+\midrule
+\endhead
+\code{Result::Success}         & 0x00 & Success \\
+\code{Result::Failure}         & 0x01 & Generic failure \\
+\code{Result::UnknownCommand}  & 0x02 & Command not recognised \\
+\code{Result::UnknownId}       & 0x03 & Unknown ID \\
+\code{Result::ReadOnly}        & 0x04 & Register is read-only \\
+\code{Result::UnknownRegister} & 0x05 & Register does not exist \\
+\code{Result::StringFormat}    & 0x06 & String format error \\
+\code{Result::DataFormat}      & 0x07 & Data format error \\
+\code{Result::WriteOnly}       & 0x0B & Register is write-only \\
+\midrule
+\code{Result::Timeout}         & -1   & No reply within the timeout (library) \\
+\code{Result::BusError}        & -2   & Bus not open, or send-only frame failed (library) \\
+\bottomrule
+\end{longtable}
+
+Helpers:
+\begin{itemize}
+  \item \code{bool ok(Result r)}: true only for \code{Result::Success}.
+  \item \code{const char* to_string(Result r)}: a short readable
+        description.
+\end{itemize}
+
+A method's output arguments are only written when it returns
+\code{Success}; otherwise they keep their previous value.
+
+\subsection{Units}
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Quantity} & \textbf{Unit} \\
+\midrule
+Position command (\code{position_control}) & rad, output shaft \\
+Position command (\code{position_control_deg}) & degrees, output shaft \\
+Speed command (\code{speed_control}) & RPM \\
+Torque command (\code{torque_control}) & N\,m \\
+Duration & ms, 24-bit (max 16\,777\,215) \\
+Feedback position / speed / torque & rad, rad/s, N\,m \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Note that speed is \emph{commanded} in RPM (per the spec) but the
+\code{Feedback} speed is in rad/s.
+
+\subsection{Threading}
+
+A \code{Motor} can be used from several threads. The \code{SocketCAN} bus
+lock serialises all requests on the bus. If a sequence of commands to the
+same motor must not be interleaved with another thread's commands, use your
+own lock around the sequence.
+
+\subsection{Timeouts}
+
+The reply timeout is set per motor in the constructor and defaults to
+\code{Motor::kDefaultTimeoutMs} (20\,ms). A command that times out returns
+\code{Result::Timeout} and \code{online()} becomes \code{false} until a later
+command gets a reply.
+
+%======================================================================
+\section{API reference}
+
+All names below are in \code{namespace steadywin2}.
+
+\subsection{Construction and initialisation}
+
+\begin{lstlisting}
+Motor(SocketCAN* can, uint32_t can_id,
+      int timeout_ms = Motor::kDefaultTimeoutMs);
+bool init();
+\end{lstlisting}
+
+The constructor only stores its arguments. \code{Motor} cannot be copied.
+
+\code{init()} reads the gear ratio (configuration \code{0x11}) and torque
+constant (float configuration \code{0x03}). It returns \code{true} if both
+were read. Both values are needed to convert the torque in control replies
+to N\,m. Without \code{init()}, \code{Feedback::torque} is 0. Read the cached
+values with \code{gear_ratio()} and \code{torque_constant()}.
+
+\begin{lstlisting}
+uint32_t can_id() const;
+bool     online() const;   // last command got a reply
+\end{lstlisting}
+
+\subsection{Configuration (persistent settings)}
+
+\begin{lstlisting}
+Result reset_config();     // all settings back to factory defaults
+Result refresh_config();   // apply previously modified settings
+Result modify_config  (ConfInt   item, int32_t value);
+Result modify_config  (ConfFloat item, float   value);
+Result retrieve_config(ConfInt   item, int32_t& value);
+Result retrieve_config(ConfFloat item, float&   value);
+\end{lstlisting}
+
+The overload picks the configuration type (integer or float) from the enum.
+Most items take effect immediately; \code{ConfInt::PwmFrequency} takes effect
+after a reboot. See Tables~\ref{tab:confint} and~\ref{tab:conffloat}.
+
+\begin{lstlisting}
+int32_t ratio;
+if (ok(m.retrieve_config(ConfInt::GearRatio, ratio)))
+    std::cout << "gear ratio " << ratio << ":1\n";
+
+m.modify_config(ConfInt::DefaultKpPosition, 120);
+\end{lstlisting}
+
+\textbf{Caution.} Writing \code{ConfInt::CanId}, \code{ConfInt::CanBaudRate}
+or \code{ConfInt::CanProtocol} changes how the motor is reached and takes
+effect immediately. The \code{Motor} object does not follow the change.
+
+\subsection{Motor control}
+
+\begin{lstlisting}
+Result start();   // enter running state
+Result stop();    // exit running state
+Result torque_control      (float torque_nm,    uint32_t duration_ms = 0);
+Result speed_control       (float speed_rpm,    uint32_t duration_ms = 0);
+Result position_control    (float position_rad, uint32_t duration_ms = 0);
+Result position_control_deg(float position_deg, uint32_t duration_ms = 0);
+Result stop_control();     // abort the current control command
+Feedback feedback() const;
+\end{lstlisting}
+
+The motor must be started with \code{start()} before control commands move
+it. \code{duration_ms} is the execution time of the command, in
+milliseconds.
+
+\paragraph{Zero duration.}
+The drivers misbehave when sent a duration of 0, so the library never sends
+one. When \code{duration_ms} is 0 (the default) the motor's default duration
+is used instead: \code{Motor::kDefaultDurationMs} = 50\,ms, changeable per
+motor:
+
+\begin{lstlisting}
+void     set_default_duration_ms(uint32_t ms);  // 0 is ignored
+uint32_t default_duration_ms() const;
+\end{lstlisting}
+
+The old library used 10\,ms for the GIM3505-8 and 50\,ms for the GIM4310-36.
+
+\paragraph{Feedback.}
+Each successful torque, speed or position command stores the motor's reply
+in a \code{Feedback}:
+
+\begin{lstlisting}
+struct Feedback {
+    bool  valid;        // false until the first control reply arrives
+    int   temperature;  // motor or board temperature, whichever is higher
+    float position;     // rad, range [-12.5, 12.5]
+    float speed;        // rad/s, range [-65, 65]
+    float torque;       // N.m (requires init())
+};
+\end{lstlisting}
+
+These values are encoded with limited resolution (16-bit position, 12-bit
+speed and torque) as described in Section~\ref{sec:encoding}. For a precise
+angle or speed, use \code{position_rad()} or \code{speed_rpm()}, which read
+full floats.
+
+\subsection{Runtime parameters (gains)}
+
+\begin{lstlisting}
+Result modify_param  (Param p, uint32_t value);
+Result retrieve_param(Param p, uint32_t& value);
+\end{lstlisting}
+
+Runtime gains take effect immediately and are not saved. The saved defaults
+are the \code{ConfInt::Default*} configuration items. See
+Table~\ref{tab:param}.
+
+\subsection{Status}
+
+\begin{lstlisting}
+Result get_version(uint32_t& version);
+Result get_fault(uint8_t& faults);       // bitmask, see Table 9
+Result ack_fault();
+Result retrieve_indicator(Indicator ind, float& value);
+Result calibrate(Calibration type);      // PhaseOrder or Encoder
+Result enter_firmware_update();
+\end{lstlisting}
+
+\paragraph{Faults.}
+When a fault occurs the motor stops and refuses further commands until the
+fault is acknowledged with \code{ack_fault()}. \code{get_fault} returns a
+bitmask, and \code{fault_to_string(faults)} turns it into readable text.
+The spec advises polling \code{get_fault} regularly while the motor runs.
+
+\begin{lstlisting}
+uint8_t faults;
+if (ok(m.get_fault(faults)) && faults != FaultNone) {
+    std::cerr << "fault: " << fault_to_string(faults) << "\n";
+    m.ack_fault();
+}
+\end{lstlisting}
+
+\paragraph{Calibration} makes the driver move the motor. Only run it with
+the motor free to turn.
+
+\paragraph{Firmware update} switches the driver into update mode. No reply
+is sent and the motor stops answering normal commands. The library only
+sends the frame, and does not implement the update itself.
+
+\subsection{Convenience readings}
+
+\begin{lstlisting}
+Result position_rad(float& rad);     // indicator 0x13, output shaft
+Result position_deg(float& deg);
+Result position_rad(std::atomic<float>& rad);
+Result position_deg(std::atomic<float>& deg);
+Result speed_rpm(float& rpm);        // indicator 0x14, output shaft
+Result speed_rad_s(float& rad_s);
+Result bus_voltage(float& volts);    // indicator 0x00
+\end{lstlisting}
+
+The \code{std::atomic<float>} overloads of \code{position_rad} and
+\code{position_deg} are for positions shared between threads, for example a
+control thread that updates a value read by a network thread. Like the other
+methods, they only store a new value when the read succeeds.
+
+\begin{lstlisting}
+std::atomic<float> joint1_deg{0.0f};
+// control thread:
+m.position_deg(joint1_deg);
+// any other thread:
+float now = joint1_deg.load();
+\end{lstlisting}
+
+\subsection{CAN protocol selection}
+
+\begin{lstlisting}
+Result set_can_protocol_mit(bool mit);  // config 0x1C
+\end{lstlisting}
+
+This writes the protocol setting, which takes effect immediately. After
+switching to MIT the motor no longer answers this library's commands. The
+spec does not define the MIT frame format, so this library does not
+implement MIT control.
+
+\subsection{Encoding helpers}
+
+\code{namespace steadywin2::codec} exposes the low-level byte packing
+(\code{put_u32}, \code{put_u24}, \code{put_f32}, \code{get_u32},
+\code{get_f32}) and \code{decode_feedback}, for testing and debugging.
+
+%======================================================================
+\section{Reference tables}
+
+\begin{longtable}{@{}>{\ttfamily}l l l l@{}}
+\caption{Integer configuration items (\texttt{ConfInt})}\label{tab:confint}\\
+\toprule
+\textrm{\textbf{ID}} & \textbf{Enum value} & \textbf{Meaning} & \textbf{Access} \\
+\midrule
+\endfirsthead
+\toprule
+\textrm{\textbf{ID}} & \textbf{Enum value} & \textbf{Meaning} & \textbf{Access} \\
+\midrule
+\endhead
+0x00 & \code{PolePairs}           & Pole pairs & R/W \\
+0x01 & \code{RatedCurrent}        & Rated current (A) & R/W \\
+0x02 & \code{MaxSpeed}            & Max speed (RPM) & R/W \\
+0x06 & \code{RatedVoltage}        & Rated voltage (V) & R/W \\
+0x07 & \code{PwmFrequency}        & PWM frequency (Hz), after reboot & R/W \\
+0x08 & \code{DefaultKpCurrent}    & Default current-loop KP & R/W \\
+0x09 & \code{DefaultKiCurrent}    & Default current-loop KI & R/W \\
+0x0C & \code{DefaultKpSpeed}      & Default speed-loop KP & R/W \\
+0x0D & \code{DefaultKiSpeed}      & Default speed-loop KI & R/W \\
+0x0E & \code{DefaultKpPosition}   & Default position-loop KP & R/W \\
+0x0F & \code{DefaultKiPosition}   & Default position-loop KI & R/W \\
+0x10 & \code{DefaultKdPosition}   & Default position-loop KD & R/W \\
+0x11 & \code{GearRatio}           & Gear ratio & R/W \\
+0x12 & \code{CanId}               & CAN ID & R/W \\
+0x13 & \code{HostCanId}           & Host CAN ID & R/W \\
+0x14 & \code{ZeroPosition}        & Zero position, output shaft$^\dagger$ & R/W \\
+0x15 & \code{PowerOffPosition}    & Power-off position, output shaft$^\dagger$ & R \\
+0x16 & \code{OverVoltage}         & Over-voltage threshold (V) & R/W \\
+0x17 & \code{UnderVoltage}        & Under-voltage threshold (V) & R/W \\
+0x18 & \code{CanBaudRate}         & CAN baud rate & R/W \\
+0x19 & \code{DefaultKpFluxWeaken} & Default flux-weakening KP & R/W \\
+0x1A & \code{DefaultKiFluxWeaken} & Default flux-weakening KI & R/W \\
+0x1C & \code{CanProtocol}         & 0 = SteadyWin GIM, 1 = MIT & R/W \\
+0x20 & \code{OverTemperature}     & Over-temperature threshold & R/W \\
+\bottomrule
+\end{longtable}
+\noindent$^\dagger$\,16-bit angle within one revolution:
+$\text{rad} = \text{value}\cdot 2\pi / 65536$.
+
+\begin{longtable}{@{}>{\ttfamily}l l l@{}}
+\caption{Float configuration items (\texttt{ConfFloat})}\label{tab:conffloat}\\
+\toprule
+\textrm{\textbf{ID}} & \textbf{Enum value} & \textbf{Meaning} \\
+\midrule
+0x00 & \code{Rs}                & Phase resistance ($\Omega$) \\
+0x01 & \code{Ls}                & Phase inductance (H) \\
+0x02 & \code{BackEmfConstant}   & Back-EMF constant (Vrms/kRPM) \\
+0x03 & \code{TorqueConstant}    & Torque constant (N\,m/A) \\
+0x04 & \code{SamplingResistor}  & Sampling resistor ($\Omega$) \\
+0x05 & \code{AmplificationGain} & Amplification gain \\
+\bottomrule
+\end{longtable}
+
+\begin{longtable}{@{}>{\ttfamily}l l l@{}}
+\caption{Runtime parameters (\texttt{Param}), 32-bit unsigned}\label{tab:param}\\
+\toprule
+\textrm{\textbf{ID}} & \textbf{Enum value} & \textbf{Meaning} \\
+\midrule
+0x00 & \code{KpCurrent}    & Current-loop KP \\
+0x01 & \code{KiCurrent}    & Current-loop KI \\
+0x02 & \code{KpSpeed}      & Speed-loop KP \\
+0x03 & \code{KiSpeed}      & Speed-loop KI \\
+0x04 & \code{KpPosition}   & Position-loop KP \\
+0x05 & \code{KiPosition}   & Position-loop KI \\
+0x06 & \code{KdPosition}   & Position-loop KD \\
+0x07 & \code{KpFluxWeaken} & Flux-weakening KP \\
+0x08 & \code{KiFluxWeaken} & Flux-weakening KI \\
+\bottomrule
+\end{longtable}
+
+\begin{longtable}{@{}>{\ttfamily}l l l@{}}
+\caption{Fault bits (\texttt{Fault})}\label{tab:fault}\\
+\toprule
+\textrm{\textbf{Bit}} & \textbf{Enum value} & \textbf{Meaning} \\
+\midrule
+0x00 & \code{FaultNone}              & No fault \\
+0x01 & \code{FaultFocFrequency}      & FOC frequency too high \\
+0x02 & \code{FaultOverVoltage}       & Over voltage \\
+0x04 & \code{FaultUnderVoltage}      & Under voltage \\
+0x08 & \code{FaultOverTemperature}   & Over temperature \\
+0x10 & \code{FaultStartFailure}      & Start failure \\
+0x40 & \code{FaultOverCurrent}       & Over current \\
+0x80 & \code{FaultSoftwareException} & Software exception \\
+\bottomrule
+\end{longtable}
+
+\begin{longtable}{@{}>{\ttfamily}l l l@{}}
+\caption{Indicators (\texttt{Indicator}), returned as float}\label{tab:indicator}\\
+\toprule
+\textrm{\textbf{ID}} & \textbf{Enum value} & \textbf{Meaning} \\
+\midrule
+\endfirsthead
+\toprule
+\textrm{\textbf{ID}} & \textbf{Enum value} & \textbf{Meaning} \\
+\midrule
+\endhead
+0x00 & \code{BusVoltage}      & Bus voltage (V) \\
+0x01 & \code{DriverBoardTemp} & Driver board temperature \\
+0x02 & \code{MotorTemp}       & Motor temperature \\
+0x03 & \code{Power}           & Power (W) \\
+0x04--0x06 & \code{Ia}, \code{Ib}, \code{Ic} & Phase currents (A) \\
+0x07--0x08 & \code{Ialpha}, \code{Ibeta} & Stationary-frame currents (A) \\
+0x09--0x0A & \code{Iq}, \code{Id} & Rotating-frame currents (A) \\
+0x0B--0x0C & \code{TargetIq}, \code{TargetId} & Current targets (A) \\
+0x0D--0x0E & \code{Vq}, \code{Vd} & Rotating-frame voltages (V) \\
+0x0F--0x10 & \code{Valpha}, \code{Vbeta} & Stationary-frame voltages (V) \\
+0x11 & \code{RotorElecAngle}  & Rotor electrical angle (rad) \\
+0x12 & \code{RotorMechAngle}  & Rotor mechanical angle (rad) \\
+0x13 & \code{OutputMechAngle} & Output shaft mechanical angle (rad) \\
+0x14 & \code{OutputSpeed}     & Output shaft speed (RPM) \\
+0x15 & \code{OutputPower}     & Output power (W) \\
+\bottomrule
+\end{longtable}
+
+%======================================================================
+\section{Control reply encoding}
+\label{sec:encoding}
+
+Torque, speed and position control replies have this layout:
+
+\begin{center}
+\begin{tabular}{@{}cccccccc@{}}
+\toprule
+B0 & B1 & B2 & B3 & B4 & B5 & B6 & B7 \\
+\midrule
+cmd & RES & Temp & Pos0 & Pos1 & ST0 & ST1 & ST2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{align*}
+p_\text{int} &= \text{Pos0} + 256\,\text{Pos1}, &
+\text{position} &= p_\text{int}\cdot\frac{25}{65535} - 12.5 \ \text{rad}\\
+s_\text{int} &= 16\,\text{ST0} + \text{ST1}_{[7:4]}, &
+\text{speed} &= s_\text{int}\cdot\frac{130}{4095} - 65 \ \text{rad/s}\\
+t_\text{int} &= 256\,\text{ST1}_{[3:0]} + \text{ST2}, &
+\text{torque} &= t_\text{int}\cdot\frac{2T}{4095} - T \ \text{N\,m},
+\quad T = 225\,K_t\,N
+\end{align*}
+
+where $K_t$ is the torque constant and $N$ the gear ratio, both read by
+\code{init()}. The resulting resolutions are about 0.38\,mrad (position)
+and 0.032\,rad/s (speed).
+
+%======================================================================
+\section{Test program}
+
+\code{code/tests/stw2_test.cpp} exercises the library. It talks \emph{only}
+to the motor with CAN ID 1, on \code{can0}.
+
+\begin{lstlisting}[language=bash]
+./stw2_test             # read-only: version, faults, settings,
+                        # gains, bus voltage, temperature, position, speed
+./stw2_test move 10     # also: start, move +10 deg relative over 500 ms,
+                        # return, stop (refuses more than 30 deg)
+\end{lstlisting}
+
+Run the read-only form first to check communication before using
+\code{move}.
+
+%======================================================================
+\section{Notes and limitations}
+
+\begin{itemize}
+  \item \textbf{Hardware validation.} At the time of writing the library has
+        been checked offline (build, encoding tests) but not yet run against
+        a motor.
+  \item \textbf{PTS control} (\code{0x96}) is listed as ``not supported'' in
+        the spec and is not implemented.
+  \item \textbf{MIT protocol} frames are not part of the spec and are not
+        implemented. Only the protocol switch is available.
+  \item \textbf{Spec typos handled:} the integer-decoding formula in the
+        spec uses \code{DATA2} twice (the library decodes plain
+        little-endian), and the Calibration reply is shown with command byte
+        \code{0xB4} instead of \code{0xB5} (the library accepts both).
+  \item \textbf{RS485} framing from the spec is not supported. The library
+        is CAN only.
+\end{itemize}
+
+%======================================================================
+\section{Migrating from the old \texorpdfstring{\texttt{Steadywin}}{Steadywin} class}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.45\textwidth}>{\raggedright\arraybackslash}p{0.5\textwidth}@{}}
+\toprule
+\textbf{Old (\code{steadywin.h})} & \textbf{New (\code{steadywin2.h})} \\
+\midrule
+\endhead
+\code{Steadywin m(&can, id, type);} &
+\code{Motor m(&can, id); m.init();} \\
+\code{start_motor()} / \code{stop_motor()} & \code{start()} / \code{stop()} \\
+\code{pos_control_rad(p, d)} & \code{position_control(p, d)} \\
+\code{pos_control_deg(p, d)} & \code{position_control_deg(p, d)} \\
+\code{float get_position_deg()} & \code{Result position_deg(float&)} \\
+\code{float get_speed_rpm()} & \code{Result speed_rpm(float&)} \\
+\code{mod_config(id, v)} / \code{retr_config(id, v)} &
+\code{modify_config(ConfInt::..., v)} / \code{retrieve_config(...)} \\
+\code{get_torq_const()} / \code{get_gear_ratio()} &
+\code{init()}, then \code{torque_constant()} / \code{gear_ratio()} \\
+\code{get_KP_position()} etc. &
+\code{retrieve_config(ConfInt::DefaultKpPosition, v)} \\
+\code{set_KP_position(v)} etc. &
+\code{modify_config(ConfInt::DefaultKpPosition, v)} \\
+\code{mod_param} / \code{retr_param} & \code{modify_param} / \code{retrieve_param} \\
+\code{retr_indicator(id, v)} & \code{retrieve_indicator(Indicator::..., v)} \\
+\code{set_can_protocol(1)} & \code{set_can_protocol_mit(true)} \\
+\code{ok()} & \code{online()} \\
+\code{move_smooth_deg} / \code{move_smooth_rad} & not provided \\
+\code{mit_enter}, \code{mit_control}, \dots & not provided \\
+\bottomrule
+\end{longtable}
+
+Behaviour differences to watch for:
+\begin{itemize}
+  \item The old constructor talked to the motor and the old destructor
+        called \code{stop_motor()}. The new \code{Motor} does neither: call
+        \code{init()} after construction and \code{stop()} before shutdown
+        yourself.
+  \item The old library added per-model position offsets
+        (\code{GIM3505_8_OFFSET}, \code{GIM4310_36_OFFSET}) to the feedback
+        position. The new library decodes positions exactly as the spec
+        describes, so the numbers can differ from the old ones.
+  \item Methods return a \code{Result} instead of an \code{int}, and
+        readings come back through reference arguments instead of the return
+        value.
+\end{itemize}
+
+\end{document}

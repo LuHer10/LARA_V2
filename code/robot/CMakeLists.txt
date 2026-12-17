@@ -7,6 +7,7 @@ add_library(robotlib
     network.cpp
     servo.cpp
     steadywin.cpp
+    steadywin2.cpp
     GIM6010.cpp
     socketcan.cpp
 )
